@@ -45,29 +45,46 @@ Limits to know about:
 
 Very long or 4K videos can run past these limits. Pick a lower quality in that case.
 
-### Cookies (YouTube, Instagram, Reddit, Vimeo…)
+### YouTube, Instagram, Reddit, Vimeo: server cookies and proxy
 
-Sites like YouTube flag traffic from data-center IPs, Vercel's included, and answer with *"Sign in to confirm you're not a bot"* or *"login required"*. Your home connection doesn't hit this, but the server does. The fix is to let the server send a logged-in session, which yt-dlp reads from cookies.
+Sites like YouTube flag traffic from data-center IPs, Vercel's included, and answer with *"Sign in to confirm you're not a bot"*. Your home connection doesn't hit this, but the server does. The server has to send a logged-in session (cookies), ideally through a residential proxy.
 
-**In the app:** open **Cookies** under the link field and paste cookies exported from your browser:
+This is set up **once by the site owner**, so visitors don't need to do anything.
 
-1. Install a cookie export extension, for example **Get cookies.txt LOCALLY** or **Cookie-Editor**.
-2. Open the site (for example youtube.com) and log in. A spare account is the safest choice.
-3. Export the cookies as Netscape `cookies.txt` or JSON and paste them into the field.
+#### 1. Export cookies from a spare account (one time)
 
-The cookies are saved only in your browser's `localStorage`. They are sent with each request, written to a private temp file for that one yt-dlp run, and deleted right after.
+1. Create a spare Google account. Don't use your main one: cookies give full access to the account.
+2. Open a private/incognito window and log in to youtube.com with it.
+3. Install **Get cookies.txt LOCALLY**, click *Export* and save `cookies.txt`.
+4. Close the incognito window **without logging out**. Logging out invalidates the cookies.
+5. Uninstall the extension.
 
-Cookies are as powerful as a password for the account they come from. Use a spare account, and don't paste them into instances you don't control. YouTube can still block some requests even with cookies. A residential proxy (`YTDLP_PROXY`) helps in that case.
+#### 2. Add them to Vercel
 
-**Server-wide defaults (optional):** set these environment variables in the Vercel project settings:
+1. In the Vercel project, open **Settings → Environment Variables**.
+2. Add `YTDLP_COOKIES` and paste the whole contents of `cookies.txt`. Mark it *Sensitive*.
+3. Redeploy (**Deployments → … → Redeploy**).
+4. Open `/api/health`. `"server_cookies": true` means the cookies were loaded.
+
+A single `cookies.txt` can hold cookies for several sites. Export again while logged in to Instagram, Reddit and so on, and combine the lines.
+
+#### 3. Add a residential proxy if YouTube still blocks
+
+YouTube can block a data-center IP even with valid cookies. Set `YTDLP_PROXY` to a residential proxy URL, for example `http://user:pass@host:port`.
+
+#### Maintenance
+
+Cookies expire or get revoked after a few weeks. When YouTube errors come back, repeat step 1 and update the variable.
 
 | Variable | Purpose |
 | --- | --- |
-| `YTDLP_COOKIES` | Default cookies, used when the user pastes none. Netscape `cookies.txt`, base64 of it, or a JSON export. |
-| `YTDLP_PROXY` | Proxy URL for yt-dlp, for example `http://user:pass@host:port`. |
+| `YTDLP_COOKIES` | Server cookies: Netscape `cookies.txt`, base64 of it, or a JSON export. |
+| `YTDLP_PROXY` | Proxy URL for yt-dlp. |
 | `YTDLP_EXTRACTOR_ARGS` | Extra `--extractor-args`, for example `youtube:player_client=default,tv`. |
 
-Many sites (TikTok, Wikimedia, news sites…) work without cookies.
+#### Advanced: visitor cookies
+
+Under the link field there is a hidden *"Advanced: use your own cookies"* option. A visitor can paste their own cookies there. They are kept only in that browser's `localStorage`, sent with each request, written to a temp file for a single yt-dlp run and deleted right after. Visitor cookies take priority over `YTDLP_COOKIES`.
 
 ### Health check
 
