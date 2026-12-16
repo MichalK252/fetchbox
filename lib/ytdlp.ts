@@ -1,190 +1,78 @@
 /**
  * lib/ytdlp.ts
  *
- * Framework-agnostic wrapper around the yt-dlp CLI.
- * Uses child_process.spawn for all interactions so we get streaming
- * access to stdout/stderr (needed for real-time progress reporting).
+ * Server-only wrapper around the yt-dlp CLI, designed to run inside a
+ * serverless function (Vercel) as well as on a normal Node server.
  *
- * Exports:
- *   checkYtDlpAvailable()  — probe whether yt-dlp is on PATH
- *   fetchMetadata(url)     — get title, thumbnail, duration, and formats
- *   downloadFormat(…)      — download a specific format with progress
+ * Serverless constraints this file handles:
+ *   • The only writable directory is the OS temp dir (/tmp on Vercel),
+ *     so the yt-dlp cache, cookies and downloads all live there.
+ *   • yt-dlp is shipped as a standalone binary in ./bin (downloaded at
+ *     build time by scripts/fetch-ytdlp.mjs). If the deployed file lost
+ *     its executable bit we copy it to /tmp and chmod it.
+ *   • There is no `node` on PATH inside the function, so we hand yt-dlp
+ *     the absolute path of the running Node binary for YouTube's
+ *     JavaScript challenges.
+ *
+ * Optional environment variables:
+ *   YTDLP_COOKIES          Netscape cookies.txt content (raw or base64) —
+ *                          needed when YouTube says "confirm you're not a bot"
+ *   YTDLP_PROXY            Proxy URL passed to --proxy (e.g. a residential proxy)
+ *   YTDLP_EXTRACTOR_ARGS   Extra --extractor-args value
+ *   YTDLP_PATH             Absolute path to a yt-dlp binary to use instead
  */
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import ffmpegPath from "ffmpeg-static";
+import ffmpegStatic from "ffmpeg-static";
 
 // ─── Public types ───────────────────────────────────────────────────
 
-/** A single video format extracted from yt-dlp metadata. */
 export interface VideoFormat {
   format_id: string;
   ext: string;
+  /** Label such as "1080p", "720p60" or "Audio". */
   resolution: string;
   height: number | null;
+  fps: number | null;
   filesize: number | null;
-  /** Original vcodec string, e.g. "avc1.64001F" or "vp9". */
   vcodec: string | null;
+  /** True when the stream already contains audio (no merge needed). */
+  has_audio: boolean;
+  /** True for audio-only options. */
+  audio_only: boolean;
 }
 
-/** Human-readable codec name, e.g. "H.264", "AV1", "VP9". */
-export function formatCodecName(vcodec: string | null): string {
-  if (!vcodec) return "";
-  if (vcodec.startsWith("avc1")) return "H.264";
-  if (vcodec.startsWith("av01")) return "AV1";
-  if (vcodec.startsWith("vp9") || vcodec.startsWith("vp09")) return "VP9";
-  if (vcodec.startsWith("vp8") || vcodec.startsWith("vp08")) return "VP8";
-  return vcodec.split(".")[0];
-}
-
-/** The metadata object returned by fetchMetadata(). */
 export interface VideoMetadata {
   title: string;
   thumbnail: string | null;
-  /** Duration in seconds. */
   duration: number | null;
-  /** Only formats that contain a video stream (audio-only excluded). */
+  extractor: string | null;
+  webpage_url: string;
   formats: VideoFormat[];
 }
 
-// ─── Raw yt-dlp JSON types (internal) ───────────────────────────────
-
-interface RawFormat {
-  format_id: string;
-  ext: string;
-  height?: number | null;
-  resolution?: string | null;
-  filesize?: number | null;
-  filesize_approx?: number | null;
-  vcodec?: string | null;
-  acodec?: string | null;
-}
-
-interface RawInfo {
-  title?: string;
-  playlist_title?: string | null;
-  thumbnail?: string | null;
-  thumbnails?: { url: string }[] | null;
-  duration?: number | null;
-  formats?: RawFormat[];
-}
-
-// ─── Helpers ────────────────────────────────────────────────────────
-
-/**
- * Wrap spawn() in a Promise that collects stdout/stderr and resolves
- * when the process exits.  Rejects on spawn errors (ENOENT) and
- * non-zero exit codes.
- *
- * `onStdoutLine` is an optional callback invoked for every complete
- * line written to stdout.  This is how downloadFormat() receives
- * real-time progress updates.
- */
-function runYtDlp(
-  args: string[],
-  onStdoutLine?: (line: string) => void,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("yt-dlp", args, {
-      env: {
-        ...process.env,
-        PYTHONIOENCODING: "utf-8",
-      },
-    });
-
-    let stdout = "";
-    let stderr = "";
-
-    // ── stdout ──
-    // When onStdoutLine is provided we split the stream into lines
-    // as they arrive so the caller can react to each one (e.g. parse
-    // progress percentages).  We also accumulate the full output so
-    // the resolved value always contains everything.
-    let lineBuffer = "";
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
-      stdout += text;
-
-      if (onStdoutLine) {
-        // Chunks can contain partial lines.  Buffer until we see '\n'.
-        lineBuffer += text;
-        const lines = lineBuffer.split("\n");
-        // The last element is either "" (if text ended with \n) or an
-        // incomplete line — keep it in the buffer for next time.
-        lineBuffer = lines.pop()!;
-        for (const line of lines) {
-          if (line.length > 0) onStdoutLine(line);
-        }
-      }
-    });
-
-    // ── stderr ──
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-
-    // ── spawn error (binary not found, permission denied, etc.) ──
-    child.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "ENOENT") {
-        reject(new YtDlpNotFoundError());
-      } else {
-        reject(new Error(`Failed to spawn yt-dlp: ${err.message}`));
-      }
-    });
-
-    // ── process exited ──
-    child.on("close", (code) => {
-      // Flush any remaining partial line
-      if (onStdoutLine && lineBuffer.length > 0) {
-        onStdoutLine(lineBuffer);
-      }
-
-      if (code !== 0) {
-        const message = stderr.trim() || `yt-dlp exited with code ${code}`;
-        reject(new YtDlpError(message, code ?? 1));
-        return;
-      }
-
-      resolve(stdout);
-    });
-  });
-}
-
-// ─── Custom error classes ───────────────────────────────────────────
-
-export class YtDlpNotFoundError extends Error {
-  constructor() {
-    super(
-      "yt-dlp is not installed or not on your PATH. " +
-        "Install it: https://github.com/yt-dlp/yt-dlp#installation",
-    );
-    this.name = "YtDlpNotFoundError";
-  }
-}
-
 export class YtDlpError extends Error {
-  public exitCode: number;
-  constructor(message: string, exitCode: number) {
+  status: number;
+  constructor(message: string, status = 422) {
     super(message);
     this.name = "YtDlpError";
-    this.exitCode = exitCode;
+    this.status = status;
   }
 }
 
-// ─── Public API ─────────────────────────────────────────────────────
+// ─── Paths & binaries ───────────────────────────────────────────────
 
-/**
- * Quick check: is yt-dlp installed and runnable?
- *
- * Spawns `yt-dlp --version` — if it exits 0 we're good.
- * Resolves `true`/`false`; never throws.
- */
-export async function checkYtDlpAvailable(): Promise<boolean> {
+const TMP_ROOT = path.join(os.tmpdir(), "fetchbox");
+export const DOWNLOADS_ROOT = path.join(TMP_ROOT, "downloads");
+const CACHE_DIR = path.join(TMP_ROOT, "cache");
+const BIN_DIR = path.join(TMP_ROOT, "bin");
+
+function isExecutable(p: string): boolean {
   try {
-    await runYtDlp(["--version"]);
+    fs.accessSync(p, fs.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -192,230 +80,459 @@ export async function checkYtDlpAvailable(): Promise<boolean> {
 }
 
 /**
- * Fetch video metadata without downloading.
- *
- * Spawns `yt-dlp -j --no-playlist --no-warnings <url>`, parses the
- * single-line JSON output, and returns a cleaned-up VideoMetadata
- * object with only video-capable formats.
- *
- * @throws {YtDlpNotFoundError} if yt-dlp binary is missing
- * @throws {YtDlpError}         on any yt-dlp failure (bad URL, etc.)
+ * Return an executable path for a bundled binary. If the bundled file
+ * exists but is not executable (read-only deployment bundle), copy it
+ * into /tmp once and chmod it there.
  */
-export async function fetchMetadata(url: string): Promise<VideoMetadata> {
-  const raw = await runYtDlp([
-    "-j",            // single-line JSON dump per item
-    "--no-playlist", // don't expand playlists
-    "--no-warnings", // suppress non-fatal warnings
-    "--js-runtimes", "node", // solve YouTube JS n-challenge using node
-    "--extractor-args", "youtube:player_client=android,web", // bypass cloud IP bot checks
-    url,
-  ]);
+function ensureExecutable(bundled: string, name: string): string | null {
+  if (!fs.existsSync(bundled)) return null;
+  if (isExecutable(bundled)) return bundled;
+  const copy = path.join(BIN_DIR, name);
+  if (!isExecutable(copy)) {
+    fs.mkdirSync(BIN_DIR, { recursive: true });
+    fs.copyFileSync(bundled, copy);
+    fs.chmodSync(copy, 0o755);
+  }
+  return copy;
+}
 
-  const lines = raw
-    .trim()
+let ytDlpPathCache: string | null = null;
+function ytDlpPath(): string {
+  if (ytDlpPathCache) return ytDlpPathCache;
+  const fromEnv = process.env.YTDLP_PATH;
+  const bundled = path.join(process.cwd(), "bin", "yt-dlp");
+  ytDlpPathCache =
+    (fromEnv && fs.existsSync(fromEnv) ? fromEnv : null) ??
+    ensureExecutable(bundled, "yt-dlp") ??
+    "yt-dlp"; // fall back to PATH (local development)
+  return ytDlpPathCache;
+}
+
+let ffmpegPathCache: string | null | undefined;
+function ffmpegPath(): string | null {
+  if (ffmpegPathCache !== undefined) return ffmpegPathCache;
+  const candidates = [
+    typeof ffmpegStatic === "string" ? ffmpegStatic : null,
+    path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
+  ].filter((p): p is string => !!p);
+  for (const c of candidates) {
+    const exe = ensureExecutable(c, "ffmpeg");
+    if (exe) return (ffmpegPathCache = exe);
+  }
+  return (ffmpegPathCache = null); // yt-dlp will look for ffmpeg on PATH
+}
+
+/** Write cookies from YTDLP_COOKIES (raw or base64) to /tmp once. */
+let cookiesPathCache: string | null | undefined;
+function cookiesPath(): string | null {
+  if (cookiesPathCache !== undefined) return cookiesPathCache;
+  const raw = process.env.YTDLP_COOKIES?.trim();
+  if (!raw) return (cookiesPathCache = null);
+  let content = raw;
+  if (!raw.includes("\t")) {
+    try {
+      const decoded = Buffer.from(raw, "base64").toString("utf8");
+      if (decoded.includes("\t")) content = decoded;
+    } catch {
+      /* not base64 — use as is */
+    }
+  }
+  if (!content.startsWith("# ")) content = `# Netscape HTTP Cookie File\n${content}`;
+  fs.mkdirSync(TMP_ROOT, { recursive: true });
+  const p = path.join(TMP_ROOT, "cookies.txt");
+  fs.writeFileSync(p, content.replace(/\r\n/g, "\n") + "\n");
+  return (cookiesPathCache = p);
+}
+
+/** Arguments shared by every yt-dlp invocation. */
+function baseArgs(): string[] {
+  const args = [
+    "--no-playlist",
+    "--playlist-items", "1",
+    "--no-warnings",
+    "--no-progress",
+    "--no-color",
+    "--cache-dir", CACHE_DIR,
+    "--socket-timeout", "20",
+    "--retries", "3",
+    "--extractor-retries", "2",
+    "--js-runtimes", `node:${process.execPath}`,
+  ];
+  const ff = ffmpegPath();
+  if (ff) args.push("--ffmpeg-location", ff);
+  const cookies = cookiesPath();
+  if (cookies) args.push("--cookies", cookies);
+  if (process.env.YTDLP_PROXY) args.push("--proxy", process.env.YTDLP_PROXY);
+  if (process.env.YTDLP_EXTRACTOR_ARGS) {
+    args.push("--extractor-args", process.env.YTDLP_EXTRACTOR_ARGS);
+  }
+  return args;
+}
+
+// ─── Process runner ─────────────────────────────────────────────────
+
+function run(args: string[], signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const child = spawn(ytDlpPath(), [...baseArgs(), ...args], {
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: "utf-8",
+        // PyInstaller unpacks itself into TMPDIR; HOME may be read-only.
+        TMPDIR: os.tmpdir(),
+        HOME: process.env.HOME && isWritable(process.env.HOME) ? process.env.HOME : os.tmpdir(),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const onAbort = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const out: Buffer[] = [];
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => out.push(c));
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+      if (stderr.length > 64_000) stderr = stderr.slice(-64_000);
+    });
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(
+        err.code === "ENOENT"
+          ? new YtDlpError("yt-dlp is not available on the server.", 500)
+          : new YtDlpError(`Failed to start yt-dlp: ${err.message}`, 500),
+      );
+    });
+
+    child.on("close", (code) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (signal?.aborted) return reject(new YtDlpError("Request cancelled.", 499));
+      if (code === 0) return resolve(Buffer.concat(out).toString("utf8"));
+      reject(friendlyError(stderr, code));
+    });
+  });
+}
+
+function isWritable(dir: string): boolean {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Turn yt-dlp's stderr into a short, actionable message. */
+export function friendlyError(stderr: string, code: number | null): YtDlpError {
+  const errorLines = stderr
     .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean);
+    .filter((l) => l.startsWith("ERROR:"))
+    .map((l) => l.replace(/^ERROR:\s*/, ""));
+  const raw = errorLines.at(-1) ?? stderr.trim().split("\n").at(-1) ?? `yt-dlp exited with code ${code}`;
+  const text = stderr.toLowerCase();
 
-  if (lines.length === 0) {
-    throw new Error("No metadata returned by yt-dlp");
+  if (text.includes("confirm you") && text.includes("not a bot")) {
+    return new YtDlpError(
+      "YouTube is blocking requests from this server (\"confirm you're not a bot\"). " +
+        "The server owner can fix this by setting the YTDLP_COOKIES (and optionally YTDLP_PROXY) environment variable.",
+      403,
+    );
   }
+  if (text.includes("unsupported url")) {
+    return new YtDlpError("This website or link is not supported.", 400);
+  }
+  if (
+    text.includes("--cookies") ||
+    text.includes("logged-in") ||
+    text.includes("authentication is required")
+  ) {
+    const site = raw.match(/^\[(\w+)\]/)?.[1] ?? "This site";
+    return new YtDlpError(
+      `${site} only allows downloads for logged-in users from this server. ` +
+        "The server owner can add login cookies for this site to the YTDLP_COOKIES environment variable.",
+      403,
+    );
+  }
+  if (text.includes("private video") || text.includes("login required") || text.includes("sign in to")) {
+    return new YtDlpError(`This video requires login: ${raw}`, 403);
+  }
+  if (text.includes("video unavailable") || text.includes("http error 404")) {
+    return new YtDlpError(`Video unavailable: ${raw}`, 404);
+  }
+  if (text.includes("no space left on device") || text.includes("errno 28")) {
+    return new YtDlpError(
+      "The video is too large for the server's temporary storage. Try a lower quality.",
+      413,
+    );
+  }
+  if (text.includes("requested format is not available")) {
+    return new YtDlpError("That quality is no longer available — please fetch the link again.", 409);
+  }
+  return new YtDlpError(raw.slice(0, 500), 422);
+}
 
-  const entries: RawInfo[] = [];
-  for (const line of lines) {
-    try {
-      entries.push(JSON.parse(line));
-    } catch {
-      // ignore unparseable lines
+// ─── Metadata ───────────────────────────────────────────────────────
+
+interface RawFormat {
+  format_id?: string;
+  ext?: string;
+  height?: number | null;
+  width?: number | null;
+  fps?: number | null;
+  resolution?: string | null;
+  filesize?: number | null;
+  filesize_approx?: number | null;
+  vcodec?: string | null;
+  acodec?: string | null;
+  tbr?: number | null;
+  abr?: number | null;
+  protocol?: string | null;
+  format_note?: string | null;
+}
+
+interface RawInfo extends RawFormat {
+  _type?: string;
+  title?: string;
+  thumbnail?: string | null;
+  thumbnails?: { url?: string }[] | null;
+  duration?: number | null;
+  extractor_key?: string | null;
+  webpage_url?: string | null;
+  formats?: RawFormat[];
+  entries?: RawInfo[];
+}
+
+function pickEntry(info: RawInfo): RawInfo {
+  if (info._type === "playlist" && info.entries?.length) {
+    return info.entries.find((e) => e && (e.formats?.length || e.ext)) ?? info.entries[0];
+  }
+  return info;
+}
+
+const VIDEO_EXTS = ["mp4", "webm", "mkv", "mov", "avi", "flv", "3gp", "m4v", "ts"];
+const AUDIO_EXTS = ["m4a", "mp3", "opus", "ogg", "aac", "wav", "flac", "weba"];
+
+export async function fetchMetadata(url: string, signal?: AbortSignal): Promise<VideoMetadata> {
+  const raw = await run(["-J", url], signal);
+
+  let info: RawInfo;
+  try {
+    info = JSON.parse(raw);
+  } catch {
+    throw new YtDlpError("Could not read video information from yt-dlp.", 502);
+  }
+  const entry = pickEntry(info);
+  const list: RawFormat[] = entry.formats?.length ? entry.formats : [entry];
+
+  const videos: (VideoFormat & { tbr: number })[] = [];
+  let hasAudioOnly = false;
+
+  for (const f of list) {
+    if (!f.format_id) continue;
+    if (f.ext === "mhtml" || f.format_note === "storyboard") continue;
+    const vcodec = f.vcodec ?? null;
+    const acodec = f.acodec ?? null;
+
+    const isAudioOnly =
+      vcodec === "none" || (!vcodec && !f.height && AUDIO_EXTS.includes(f.ext ?? ""));
+    if (isAudioOnly) {
+      if (acodec !== "none") hasAudioOnly = true;
+      continue;
     }
-  }
+    if (!vcodec && !f.height && !VIDEO_EXTS.includes(f.ext ?? "")) continue;
 
-  if (entries.length === 0) {
-    throw new Error("Failed to parse JSON metadata from yt-dlp output");
-  }
-
-  const mainEntry = entries[0];
-  const title = mainEntry.playlist_title || mainEntry.title || "(unknown)";
-  const thumbnail = mainEntry.thumbnail || mainEntry.thumbnails?.[0]?.url || null;
-  const duration = mainEntry.duration ?? null;
-
-  const rawFormatsList: RawFormat[] = [];
-  for (const entry of entries) {
-    if (entry.formats && entry.formats.length > 0) {
-      rawFormatsList.push(...entry.formats);
-    } else {
-      rawFormatsList.push(entry as RawFormat);
-    }
-  }
-
-  // Filter formats to video-capable streams:
-  // - vcodec is not "none"
-  // - OR ext is mp4/webm/mkv/mov/avi and vcodec is not explicitly "none"
-  const videoFormats: VideoFormat[] = rawFormatsList
-    .filter((f) => {
-      if (f.vcodec === "none") return false;
-      if (f.vcodec) return true;
-      // If vcodec is missing/null (common in HTML5 media extractors like Erome), check ext
-      const ext = f.ext;
-      return ext && ["mp4", "webm", "mkv", "mov", "avi", "flv"].includes(ext);
-    })
-    .map((f) => ({
-      format_id: f.format_id || "best",
+    const fps = f.fps && f.fps > 30 ? Math.round(f.fps) : null;
+    videos.push({
+      format_id: f.format_id,
       ext: f.ext || "mp4",
-      resolution: f.height ? `${f.height}p` : (f.resolution ?? "video"),
+      resolution: f.height ? `${f.height}p${fps ?? ""}` : (f.resolution && f.resolution !== "unknown" ? f.resolution : "Video"),
       height: f.height ?? null,
+      fps,
       filesize: f.filesize ?? f.filesize_approx ?? null,
-      vcodec: f.vcodec ?? null,
-    }));
+      vcodec,
+      // acodec missing usually means a muxed/unknown stream — treat as having audio
+      has_audio: acodec !== "none",
+      audio_only: false,
+      tbr: f.tbr ?? 0,
+    });
+  }
 
-  // Deduplicate formats by format_id
-  const uniqueFormats: VideoFormat[] = [];
-  const seenIds = new Set<string>();
+  // Keep the best stream per (resolution, container, codec family) so the
+  // picker isn't flooded with near-duplicates.
+  const best = new Map<string, VideoFormat & { tbr: number }>();
+  for (const v of videos) {
+    const key = `${v.resolution}|${v.ext}|${(v.vcodec ?? "").split(".")[0]}`;
+    const prev = best.get(key);
+    const score = (x: typeof v) => (x.has_audio ? 1e9 : 0) + x.tbr; // prefer muxed (more compatible)
+    if (!prev || score(v) > score(prev)) best.set(key, v);
+  }
 
-  for (const fmt of videoFormats) {
-    if (!seenIds.has(fmt.format_id)) {
-      seenIds.add(fmt.format_id);
-      uniqueFormats.push(fmt);
-    }
+  const formats: VideoFormat[] = [...best.values()]
+    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.tbr - a.tbr)
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    .map(({ tbr, ...rest }) => rest);
+
+  // Always offer an automatic "best" choice and, if possible, audio only.
+  formats.unshift({
+    format_id: "best",
+    ext: "mp4",
+    resolution: "Best quality",
+    height: null,
+    fps: null,
+    filesize: null,
+    vcodec: null,
+    has_audio: true,
+    audio_only: false,
+  });
+  if (hasAudioOnly || list.some((f) => f.acodec && f.acodec !== "none")) {
+    formats.push({
+      format_id: "audio",
+      ext: "m4a",
+      resolution: "Audio only",
+      height: null,
+      fps: null,
+      filesize: null,
+      vcodec: null,
+      has_audio: true,
+      audio_only: true,
+    });
   }
 
   return {
-    title,
-    thumbnail,
-    duration,
-    formats: uniqueFormats.length > 0 ? uniqueFormats : [
-      {
-        format_id: "best",
-        ext: "mp4",
-        resolution: "default",
-        height: null,
-        filesize: null,
-        vcodec: null,
-      }
-    ],
+    title: entry.title || info.title || "video",
+    thumbnail: entry.thumbnail || entry.thumbnails?.at(-1)?.url || info.thumbnail || null,
+    duration: entry.duration ?? null,
+    extractor: entry.extractor_key ?? info.extractor_key ?? null,
+    webpage_url: entry.webpage_url || info.webpage_url || url,
+    formats,
   };
 }
 
-/**
- * Download a specific format and report real-time progress.
- *
- * Spawns:
- *   yt-dlp -f <formatId> -o <outputTemplate> --newline --no-playlist <url>
- *
- * The `--newline` flag forces yt-dlp to print each progress update on
- * its own line (instead of overwriting with \r).  This lets us parse
- * lines like:
- *
- *   [download]  42.3% of ~150.00MiB at  5.23MiB/s ETA 00:18
- *
- * and extract the percentage.
- *
- * @param url            The video URL
- * @param formatId       The format_id to download (from fetchMetadata)
- * @param outputTemplate yt-dlp output template, e.g. "downloads/%(title)s.%(ext)s"
- * @param onProgress     Called with a number 0–100 as the download progresses
- * @returns              The absolute path of the downloaded file
- *
- * @throws {YtDlpNotFoundError} if yt-dlp binary is missing
- * @throws {YtDlpError}         on any yt-dlp failure
- */
-export async function downloadFormat(
-  url: string,
-  formatId: string,
-  outputTemplate: string,
-  onProgress: (percent: number) => void,
-): Promise<string> {
-  // ── Progress-line regex ──
-  // Matches lines like:
-  //   [download]  42.3% of ~150.00MiB ...
-  //   [download] 100% of 150.00MiB ...
-  // Captures the percentage number.
-  const progressRe = /\[download\]\s+([\d.]+)%/;
+// ─── Download ───────────────────────────────────────────────────────
 
-  // Track the last file destination line:
-  //   [download] Destination: /path/to/file.mp4
-  //   [download] /path/to/file.mp4 has already been downloaded
-  const destinationRe = /\[download\] Destination:\s+(.+)/;
-  const alreadyRe = /\[download\]\s+(.+) has already been downloaded/;
-
-  // We'll also use --print after_move:filepath to reliably get the
-  // final path after any post-processing moves/merges.
-  let candidatePath = "";
-
-  const formatSpec = formatId.includes("+")
-    ? formatId
-    : `${formatId}+bestaudio/best`;
-
-  const args = [
-    "-f",
-    formatSpec,
-    "-o",
-    outputTemplate,
-    "--merge-output-format", "mp4",
-    "--remux-video", "mp4",
-    "--newline",       // one progress line per update
-    "--no-playlist",
-    "--progress",      // force progress reporting alongside --print
-    "--js-runtimes", "node", // solve YouTube JS n-challenge using node
-    "--extractor-args", "youtube:player_client=android,web", // bypass cloud IP bot checks
-    "--print", "after_move:filepath",  // print final path after post-processing
-  ];
-
-  if (ffmpegPath) {
-    args.push("--ffmpeg-location", ffmpegPath);
+/** Map a picker choice to a yt-dlp format selector with fallbacks. */
+export function formatSelector(formatId: string): string {
+  if (formatId === "best") {
+    return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b";
   }
+  if (formatId === "audio") {
+    return "ba[ext=m4a]/ba/b";
+  }
+  // Explicit id: use it as-is when it already carries audio, otherwise
+  // merge the best matching audio; fall back to the id alone and finally
+  // to the best available.
+  return `${formatId}[acodec!=none]/${formatId}+ba[ext=m4a]/${formatId}+ba/${formatId}/b`;
+}
 
-  args.push(url);
-
-  const output = await runYtDlp(
-    args,
-    (line) => {
-      // ── Parse progress updates ──
-      const progressMatch = line.match(progressRe);
-      if (progressMatch) {
-        const pct = parseFloat(progressMatch[1]);
-        if (!Number.isNaN(pct)) {
-          onProgress(pct);
+/** Remove leftover download dirs from earlier invocations on this instance. */
+export function cleanupOldDownloads(maxAgeMs = 15 * 60 * 1000): void {
+  try {
+    for (const name of fs.readdirSync(DOWNLOADS_ROOT)) {
+      const dir = path.join(DOWNLOADS_ROOT, name);
+      try {
+        if (Date.now() - fs.statSync(dir).mtimeMs > maxAgeMs) {
+          fs.rmSync(dir, { recursive: true, force: true });
         }
-        return;
-      }
-
-      // ── Capture potential file path ──
-      const trimmed = line.trim();
-      const destMatch = trimmed.match(destinationRe);
-      const alreadyMatch = trimmed.match(alreadyRe);
-
-      if (destMatch) {
-        candidatePath = destMatch[1].trim();
-      } else if (alreadyMatch) {
-        candidatePath = alreadyMatch[1].trim();
-      } else if (trimmed.length > 0 && !trimmed.startsWith("[")) {
-        candidatePath = trimmed;
-      }
-    },
-  );
-
-  // ── Find the actual file path that exists on disk ──
-  let finalPath = "";
-
-  if (candidatePath && fs.existsSync(candidatePath)) {
-    finalPath = candidatePath;
-  } else {
-    // Scan all non-empty stdout lines in reverse to find the one that exists on disk
-    const lines = output.trim().split("\n").map((l) => l.trim()).filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (fs.existsSync(lines[i])) {
-        finalPath = lines[i];
-        break;
+      } catch {
+        /* ignore */
       }
     }
+  } catch {
+    /* directory doesn't exist yet */
+  }
+}
+
+/**
+ * Download `formatId` of `url` into a fresh temp directory and return the
+ * path of the finished file. The caller must delete `dir` when done.
+ */
+export async function downloadToTemp(
+  url: string,
+  formatId: string,
+  signal?: AbortSignal,
+): Promise<{ dir: string; file: string }> {
+  const dir = path.join(DOWNLOADS_ROOT, crypto.randomUUID());
+  fs.mkdirSync(dir, { recursive: true });
+
+  const args = [
+    "-f", formatSelector(formatId),
+    "--paths", dir,
+    "-o", "%(title).120B [%(id).40B].%(ext)s",
+    "--restrict-filenames",
+    "--no-part",
+    "--concurrent-fragments", "4",
+  ];
+  if (formatId !== "audio") {
+    args.push(
+      "--merge-output-format", "mp4/mkv",
+      "--format-sort", "ext:mp4:m4a,res,fps,vcodec:h264",
+    );
+  }
+  args.push(url);
+
+  try {
+    await run(args, signal);
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
   }
 
-  // Fallback if file check fails
-  if (!finalPath) {
-    const lines = output.trim().split("\n").map((l) => l.trim()).filter(Boolean);
-    finalPath = candidatePath || lines[lines.length - 1] || "";
-  }
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => !/\.(part|ytdl|temp)$/.test(f) && !/\.f\d+\./.test(f))
+    .map((f) => ({ f, size: fs.statSync(path.join(dir, f)).size }))
+    .sort((a, b) => b.size - a.size);
 
-  return finalPath;
+  if (!files.length) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new YtDlpError("yt-dlp finished but produced no file.", 502);
+  }
+  return { dir, file: path.join(dir, files[0].f) };
+}
+
+export function validateUrl(input: unknown): string {
+  if (typeof input !== "string" || !input.trim()) {
+    throw new YtDlpError("Please paste a video link.", 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    throw new YtDlpError("That doesn't look like a valid link.", 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new YtDlpError("Only http(s) links are supported.", 400);
+  }
+  // Block obvious internal targets (SSRF protection).
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    host === "[::1]"
+  ) {
+    throw new YtDlpError("That link is not allowed.", 400);
+  }
+  return parsed.href;
+}
+
+/** Report whether yt-dlp and ffmpeg are usable (for /api/health). */
+export async function diagnostics(): Promise<Record<string, unknown>> {
+  const result: Record<string, unknown> = {
+    ytdlp_path: ytDlpPath(),
+    ffmpeg_path: ffmpegPath(),
+    cookies: !!process.env.YTDLP_COOKIES,
+    proxy: !!process.env.YTDLP_PROXY,
+    node: process.version,
+  };
+  try {
+    result.ytdlp_version = (await run(["--version"])).trim();
+  } catch (err) {
+    result.ytdlp_error = err instanceof Error ? err.message : String(err);
+  }
+  return result;
 }
