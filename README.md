@@ -1,99 +1,85 @@
 # Fetchbox
 
-Fetchbox is a fast, minimal, and clean media downloader built with Next.js 16 (App Router), TypeScript, SQLite, `yt-dlp`, and `ffmpeg`.
+Fetchbox is a fast, minimal media downloader built with Next.js 16 (App Router), TypeScript, `yt-dlp` and `ffmpeg`.
 
-It allows users to paste video links from YouTube, TikTok, Vimeo, and 1,000+ supported platforms, select resolution and format options (MP4, WEBM, H.264, AV1, VP9), track real-time download progress, and stream finished video files directly.
+**Live:** https://zgarnij.vercel.app
 
----
-
-## Features
-
-- **Multi-Platform Support**: Download videos from YouTube, TikTok, Reddit, Twitter, and any site supported by `yt-dlp`.
-- **Categorized Format Selection**: High Definition (HD) and Standard Definition (SD) options grouped into MP4 and WEBM streams with codec tags (H.264, AV1, VP9).
-- **Automatic Audio & Video Merging**: Uses `ffmpeg` to combine high-definition video and audio streams into standard `.mp4` containers.
-- **Real-Time Progress Tracking**: Background polling reports download percentage directly on the UI.
-- **SQLite Job Queue**: Powered by `better-sqlite3` with atomic transactions (`BEGIN IMMEDIATE`) to prevent concurrent process race conditions.
-- **Automatic Cleanup**: A background worker routine deletes downloaded files and job rows older than 1 hour every 5 minutes.
-- **Robust Download Streaming**: RFC 5987 / 6266 headers ensure special characters and unicode titles download cleanly across all browsers.
+Paste a link from YouTube, TikTok, Instagram, X/Twitter, Reddit, Vimeo or any of the 1,000+ sites `yt-dlp` supports, pick a quality (or audio only) and download the file.
 
 ---
 
-## Tech Stack
+## How it works
 
-- **Framework**: Next.js 16 (App Router)
-- **Language**: TypeScript
-- **Styling**: Tailwind CSS v4
-- **Database**: SQLite via `better-sqlite3`
-- **Media Processing**: `yt-dlp` & `ffmpeg-static`
-- **Runner**: `tsx`
+The app is **stateless**, so it runs on serverless platforms such as **Vercel** as well as on a normal Node server or in Docker:
+
+1. `POST /api/info` runs `yt-dlp -J` and returns the title, thumbnail, duration and available qualities.
+2. `POST /api/download` downloads the chosen quality with `yt-dlp` into the temp directory (`/tmp`), merges video and audio with `ffmpeg` when needed, **streams** the finished file to the browser and deletes it.
+
+There is no database, background worker or persistent disk. The `yt-dlp` standalone Linux binary is downloaded into `./bin` by `npm run build` (`scripts/fetch-ytdlp.mjs`), and `ffmpeg` comes from `ffmpeg-static`. Both are shipped with the serverless functions through `outputFileTracingIncludes` in `next.config.ts`.
 
 ---
 
-## Getting Started
+## Running locally
 
-### Prerequisites
+Requirements: Node.js 20+. On Linux, `npm run build` downloads yt-dlp for you. On macOS or Windows, install yt-dlp yourself so it's on your `PATH` (`brew install yt-dlp` or `winget install yt-dlp`).
 
-1. **Node.js**: v20 or higher
-2. **yt-dlp**: Must be installed and on your system `PATH`
-   - **Windows**: `winget install yt-dlp`
-   - **Mac**: `brew install yt-dlp`
-   - **Linux**: `sudo apt install yt-dlp`
-
-### Installation
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/MichalK252/fetchbox.git
-   cd fetchbox
-   ```
-
-2. Install dependencies:
-   ```bash
-   npm install
-   ```
-
-### Running Locally
-
-Start the application by running the Next.js web server and the background worker in two separate terminal windows:
-
-**Terminal 1 (Web Application):**
 ```bash
+npm install
 npm run dev
 ```
-Open http://localhost:3000 in your browser.
 
-**Terminal 2 (Background Worker):**
-```bash
-npm run worker
-```
+Open http://localhost:3000.
 
 ---
 
-## Deployment
+## Deploying to Vercel
 
-### Dockerfile
+Import the repository in Vercel, or run `npx vercel --prod`. No extra settings are needed: the build command (`npm run build`) fetches yt-dlp automatically.
 
-```dockerfile
-FROM node:20-slim
+Limits to know about:
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    yt-dlp \
-    ffmpeg \
-    python3 \
-    && rm -rf /var/lib/apt/lists/*
+| Limit | Hobby | Pro |
+| --- | --- | --- |
+| Max function duration (download + transfer) | 300 s | up to 800 s (raise `maxDuration` in `app/api/download/route.ts`) |
+| Temp disk (`/tmp`) | ~500 MB | ~500 MB |
 
-WORKDIR /app
+Very long or 4K videos can run past these limits. Pick a lower quality in that case.
 
-COPY package*.json ./
-RUN npm ci
+### Cookies (YouTube, Instagram, Reddit, Vimeo…)
 
-COPY . .
-RUN npm run build
+Sites like YouTube flag traffic from data-center IPs, Vercel's included, and answer with *"Sign in to confirm you're not a bot"* or *"login required"*. Your home connection doesn't hit this, but the server does. The fix is to let the server send a logged-in session, which yt-dlp reads from cookies.
 
-EXPOSE 3000
+**In the app:** open **Cookies** under the link field and paste cookies exported from your browser:
 
-CMD ["sh", "-c", "npm run worker & npm start"]
+1. Install a cookie export extension, for example **Get cookies.txt LOCALLY** or **Cookie-Editor**.
+2. Open the site (for example youtube.com) and log in. A spare account is the safest choice.
+3. Export the cookies as Netscape `cookies.txt` or JSON and paste them into the field.
+
+The cookies are saved only in your browser's `localStorage`. They are sent with each request, written to a private temp file for that one yt-dlp run, and deleted right after.
+
+Cookies are as powerful as a password for the account they come from. Use a spare account, and don't paste them into instances you don't control. YouTube can still block some requests even with cookies. A residential proxy (`YTDLP_PROXY`) helps in that case.
+
+**Server-wide defaults (optional):** set these environment variables in the Vercel project settings:
+
+| Variable | Purpose |
+| --- | --- |
+| `YTDLP_COOKIES` | Default cookies, used when the user pastes none. Netscape `cookies.txt`, base64 of it, or a JSON export. |
+| `YTDLP_PROXY` | Proxy URL for yt-dlp, for example `http://user:pass@host:port`. |
+| `YTDLP_EXTRACTOR_ARGS` | Extra `--extractor-args`, for example `youtube:player_client=default,tv`. |
+
+Many sites (TikTok, Wikimedia, news sites…) work without cookies.
+
+### Health check
+
+`GET /api/health` reports whether yt-dlp and ffmpeg are available in the deployment.
+
+---
+
+## Docker
+
+```bash
+docker build -t fetchbox .
+docker run -p 3000:3000 fetchbox
 ```
 
 ---
