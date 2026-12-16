@@ -1,9 +1,16 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // better-sqlite3 is a native C++ addon — it must stay as a
-  // require() at runtime, not bundled by webpack/turbopack.
-  serverExternalPackages: ["better-sqlite3"],
+  // ffmpeg-static resolves its binary path at runtime — keep it external.
+  serverExternalPackages: ["ffmpeg-static"],
+
+  // Native binaries are spawned, not imported, so the file tracer can't
+  // see them. Ship them explicitly with the API functions.
+  outputFileTracingIncludes: {
+    "/api/info": ["./bin/yt-dlp"],
+    "/api/health": ["./bin/yt-dlp", "./node_modules/ffmpeg-static/ffmpeg"],
+    "/api/download": ["./bin/yt-dlp", "./node_modules/ffmpeg-static/ffmpeg"],
+  },
 };
 
 export default nextConfig;
