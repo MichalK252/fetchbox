@@ -146,23 +146,21 @@ const COOKIES_KEY = "fetchbox:cookies";
 function CookiesPanel({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const active = value.trim().length > 0;
   return (
-    <details className="group rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-sm">
-      <summary className="flex cursor-pointer select-none items-center justify-between px-4 py-3 font-medium text-zinc-600 dark:text-zinc-300 marker:content-none">
-        <span>
-          Cookies <span className="font-normal text-zinc-400">(optional, for YouTube, Instagram, Reddit…)</span>
-        </span>
-        <span
-          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
-            active
-              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-              : "bg-zinc-100 text-zinc-400 dark:bg-zinc-800"
-          }`}
-        >
-          {active ? "On" : "Off"}
-        </span>
+    <details className="group text-sm" open={active || undefined}>
+      <summary className="mx-auto flex w-fit cursor-pointer select-none items-center gap-2 text-xs font-medium text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300 marker:content-none">
+        Advanced: use your own cookies
+        {active && (
+          <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+            On
+          </span>
+        )}
       </summary>
 
-      <div className="flex flex-col gap-3 border-t border-zinc-100 dark:border-zinc-800 px-4 py-4">
+      <div className="mt-3 flex flex-col gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+        <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">
+          Only for advanced users. Most sites work without this. Cookies give full access to the
+          account they come from, so only use a spare account.
+        </p>
         <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           Some sites block downloads from servers unless the request comes from a logged-in user.
           Cookies let the server act as your browser session for that site.
@@ -387,6 +385,13 @@ export default function Home() {
               {phase.kind === "loading" ? "Fetching…" : "Fetch"}
             </button>
           </form>
+        )}
+
+        {!info && phase.kind !== "loading" && phase.kind !== "error" && (
+          <p className="-mt-4 text-xs text-zinc-400 dark:text-zinc-500">
+            Works with TikTok and 1,000+ other sites. YouTube, Instagram and a few others may be
+            temporarily unavailable.
+          </p>
         )}
 
         {phase.kind === "loading" && (

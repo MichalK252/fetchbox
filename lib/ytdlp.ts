@@ -326,8 +326,7 @@ export function friendlyError(stderr: string, code: number | null): YtDlpError {
 
   if (text.includes("confirm you") && text.includes("not a bot")) {
     return new YtDlpError(
-      "YouTube is blocking this server (\"confirm you're not a bot\"). " +
-        "Open \"Cookies\" under the link field and paste cookies from a browser that is logged in to YouTube.",
+      "YouTube is temporarily blocking downloads from this server. Please try again later or try a link from another site.",
       403,
     );
   }
@@ -341,8 +340,7 @@ export function friendlyError(stderr: string, code: number | null): YtDlpError {
   ) {
     const site = raw.match(/^\[(\w+)\]/)?.[1] ?? "This site";
     return new YtDlpError(
-      `${site} only allows downloads for logged-in users from this server. ` +
-        `Open "Cookies" under the link field and paste cookies from a browser that is logged in to ${site}.`,
+      `${site} is temporarily blocking downloads from this server. Please try again later or try a link from another site.`,
       403,
     );
   }
