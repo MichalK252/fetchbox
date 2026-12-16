@@ -42,3 +42,10 @@ next-env.d.ts
 
 # local data (SQLite DB)
 /data/
+
+# yt-dlp binary fetched at build time
+/bin/
+
+# partial / stray downloads
+*.part
+*.ytdl
