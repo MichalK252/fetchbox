@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 // ─── Types (mirror lib/ytdlp.ts) ────────────────────────────────────
 
@@ -139,6 +139,69 @@ function FormatGroup({
   );
 }
 
+// ─── Cookies panel ──────────────────────────────────────────────────
+
+const COOKIES_KEY = "fetchbox:cookies";
+
+function CookiesPanel({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const active = value.trim().length > 0;
+  return (
+    <details className="group rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-sm">
+      <summary className="flex cursor-pointer select-none items-center justify-between px-4 py-3 font-medium text-zinc-600 dark:text-zinc-300 marker:content-none">
+        <span>
+          Cookies <span className="font-normal text-zinc-400">(optional, for YouTube, Instagram, Reddit…)</span>
+        </span>
+        <span
+          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+            active
+              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+              : "bg-zinc-100 text-zinc-400 dark:bg-zinc-800"
+          }`}
+        >
+          {active ? "On" : "Off"}
+        </span>
+      </summary>
+
+      <div className="flex flex-col gap-3 border-t border-zinc-100 dark:border-zinc-800 px-4 py-4">
+        <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+          Some sites block downloads from servers unless the request comes from a logged-in user.
+          Cookies let the server act as your browser session for that site.
+        </p>
+        <ol className="list-decimal pl-5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400 space-y-1">
+          <li>
+            Install a cookie export extension, e.g. <strong>Get cookies.txt LOCALLY</strong> or{" "}
+            <strong>Cookie-Editor</strong> (Chrome / Firefox).
+          </li>
+          <li>Open the site (e.g. youtube.com) and log in. A spare account is safest.</li>
+          <li>Export the cookies (Netscape / cookies.txt or JSON) and paste them below.</li>
+        </ol>
+        <textarea
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          spellCheck={false}
+          rows={5}
+          placeholder={"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1767225600\tSID\t…"}
+          className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-[11px] outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
+        />
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[11px] text-zinc-400">
+            Saved only in this browser. Sent with each request and deleted from the server right after.
+          </p>
+          {active && (
+            <button
+              type="button"
+              onClick={() => onChange("")}
+              className="shrink-0 text-xs font-semibold text-zinc-500 hover:text-red-600 dark:text-zinc-400"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 // ─── Page ───────────────────────────────────────────────────────────
 
 export default function Home() {
@@ -146,8 +209,22 @@ export default function Home() {
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [elapsed, setElapsed] = useState(0);
+  const [cookies, setCookies] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Cookies live in localStorage only — load once, save on change.
+  useEffect(() => {
+    const saved = localStorage.getItem(COOKIES_KEY);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time hydration from localStorage
+    if (saved) setCookies(saved);
+  }, []);
+
+  function updateCookies(value: string) {
+    setCookies(value);
+    if (value.trim()) localStorage.setItem(COOKIES_KEY, value);
+    else localStorage.removeItem(COOKIES_KEY);
+  }
 
   function stopTimer() {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -174,7 +251,7 @@ export default function Home() {
       const res = await fetch("/api/info", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: url.trim(), cookies: cookies.trim() || undefined }),
         signal: ctrl.signal,
       });
       if (!res.ok) {
@@ -201,10 +278,18 @@ export default function Home() {
     timerRef.current = setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     setPhase({ kind: "preparing", format, startedAt });
 
-    const qs = new URLSearchParams({ url: info.webpage_url || url.trim(), format: format.format_id, title: info.title });
-
     try {
-      const res = await fetch(`/api/download?${qs}`, { signal: ctrl.signal });
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: info.webpage_url || url.trim(),
+          format: format.format_id,
+          title: info.title,
+          cookies: cookies.trim() || undefined,
+        }),
+        signal: ctrl.signal,
+      });
       if (!res.ok || !res.body) {
         stopTimer();
         setPhase({ kind: "error", message: await readError(res) });
@@ -399,6 +484,8 @@ export default function Home() {
             </div>
           </div>
         )}
+
+        <CookiesPanel value={cookies} onChange={updateCookies} />
       </main>
 
       <footer className="w-full text-center py-4 text-xs font-medium text-zinc-400 dark:text-zinc-600 mt-10">

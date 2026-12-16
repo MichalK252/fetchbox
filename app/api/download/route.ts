@@ -1,5 +1,5 @@
 /**
- * GET /api/download?url=…&format=…
+ * POST /api/download  { url, format, title?, cookies? }
  *
  * Downloads the requested quality with yt-dlp into the function's /tmp
  * directory (merging video + audio with ffmpeg when needed), then
@@ -44,10 +44,17 @@ function contentDisposition(fileName: string): string {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`;
 }
 
-export async function GET(request: Request) {
-  const params = new URL(request.url).searchParams;
-  const format = params.get("format") || "best";
-  const title = params.get("title");
+export async function POST(request: Request) {
+  let body: { url?: unknown; format?: unknown; title?: unknown; cookies?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "Request body must be valid JSON." }, { status: 400 });
+  }
+
+  const format = typeof body.format === "string" && body.format ? body.format : "best";
+  const title = typeof body.title === "string" ? body.title : null;
+  const cookies = typeof body.cookies === "string" ? body.cookies : null;
 
   if (!/^[\w.\-+]{1,64}$/.test(format)) {
     return Response.json({ error: "Invalid format." }, { status: 400 });
@@ -55,9 +62,9 @@ export async function GET(request: Request) {
 
   let result: { dir: string; file: string };
   try {
-    const url = validateUrl(params.get("url"));
+    const url = validateUrl(body.url);
     cleanupOldDownloads();
-    result = await downloadToTemp(url, format, request.signal);
+    result = await downloadToTemp(url, format, { signal: request.signal, cookies });
   } catch (err) {
     const status = err instanceof YtDlpError ? err.status : 500;
     const message = err instanceof Error ? err.message : "Unknown error";

@@ -15,8 +15,8 @@
  *     JavaScript challenges.
  *
  * Optional environment variables:
- *   YTDLP_COOKIES          Netscape cookies.txt content (raw or base64) —
- *                          needed when YouTube says "confirm you're not a bot"
+ *   YTDLP_COOKIES          Default cookies (Netscape cookies.txt, base64 or
+ *                          JSON export) used when the user pastes none
  *   YTDLP_PROXY            Proxy URL passed to --proxy (e.g. a residential proxy)
  *   YTDLP_EXTRACTOR_ARGS   Extra --extractor-args value
  *   YTDLP_PATH             Absolute path to a yt-dlp binary to use instead
@@ -122,30 +122,98 @@ function ffmpegPath(): string | null {
   return (ffmpegPathCache = null); // yt-dlp will look for ffmpeg on PATH
 }
 
-/** Write cookies from YTDLP_COOKIES (raw or base64) to /tmp once. */
-let cookiesPathCache: string | null | undefined;
-function cookiesPath(): string | null {
-  if (cookiesPathCache !== undefined) return cookiesPathCache;
-  const raw = process.env.YTDLP_COOKIES?.trim();
-  if (!raw) return (cookiesPathCache = null);
-  let content = raw;
-  if (!raw.includes("\t")) {
-    try {
-      const decoded = Buffer.from(raw, "base64").toString("utf8");
-      if (decoded.includes("\t")) content = decoded;
-    } catch {
-      /* not base64 — use as is */
-    }
+// ─── Cookies ────────────────────────────────────────────────────────
+//
+// Some sites (YouTube, Instagram, Reddit, Vimeo…) refuse requests coming
+// from data-center IPs unless they carry a logged-in session. yt-dlp reads
+// that session from a Netscape-format cookies.txt file.
+//
+// Cookies can come from two places:
+//   • the user, pasted into the UI and sent with each request (never stored
+//     on the server — written to a temp file and deleted right after), or
+//   • the YTDLP_COOKIES environment variable, as a server-wide default.
+
+const MAX_COOKIES_LENGTH = 512 * 1024;
+
+interface JsonCookie {
+  domain?: string;
+  hostOnly?: boolean;
+  path?: string;
+  secure?: boolean;
+  expirationDate?: number;
+  expires?: number;
+  name?: string;
+  value?: string;
+}
+
+/**
+ * Accept cookies as Netscape cookies.txt text, base64 of it, or the JSON
+ * array that browser extensions such as Cookie-Editor export, and return
+ * Netscape text that yt-dlp understands.
+ */
+export function normalizeCookies(input: string): string {
+  let text = input.trim();
+  if (!text) throw new YtDlpError("The cookies field is empty.", 400);
+  if (text.length > MAX_COOKIES_LENGTH) {
+    throw new YtDlpError("The cookies are too large (max 512 KB).", 400);
   }
-  if (!content.startsWith("# ")) content = `# Netscape HTTP Cookie File\n${content}`;
-  fs.mkdirSync(TMP_ROOT, { recursive: true });
-  const p = path.join(TMP_ROOT, "cookies.txt");
-  fs.writeFileSync(p, content.replace(/\r\n/g, "\n") + "\n");
-  return (cookiesPathCache = p);
+
+  // base64-encoded cookies.txt
+  if (!text.includes("\t") && !text.startsWith("[") && /^[A-Za-z0-9+/=\s]+$/.test(text)) {
+    const decoded = Buffer.from(text, "base64").toString("utf8");
+    if (decoded.includes("\t")) text = decoded.trim();
+  }
+
+  // JSON export (array of cookie objects)
+  if (text.startsWith("[")) {
+    let list: JsonCookie[];
+    try {
+      list = JSON.parse(text);
+    } catch {
+      throw new YtDlpError("The cookies look like JSON but could not be parsed.", 400);
+    }
+    const lines = list
+      .filter((c) => c && c.domain && c.name !== undefined)
+      .map((c) => {
+        const domain = c.domain!;
+        const includeSub = !c.hostOnly && domain.startsWith(".") ? "TRUE" : c.hostOnly ? "FALSE" : "TRUE";
+        const expiry = Math.floor(c.expirationDate ?? c.expires ?? 0);
+        return [domain, includeSub, c.path || "/", c.secure ? "TRUE" : "FALSE", String(Math.max(0, expiry)), c.name, c.value ?? ""].join("\t");
+      });
+    if (!lines.length) throw new YtDlpError("No usable cookies were found in the JSON.", 400);
+    text = lines.join("\n");
+  }
+
+  const rows = text.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("# "));
+  const valid = rows.filter((l) => l.replace(/^#HttpOnly_/, "").split("\t").length >= 7);
+  if (!valid.length) {
+    throw new YtDlpError(
+      "The cookies must be in Netscape cookies.txt format (or a JSON export from Cookie-Editor).",
+      400,
+    );
+  }
+  return `# Netscape HTTP Cookie File\n${text.replace(/\r\n/g, "\n")}\n`;
+}
+
+/** Server-wide cookies from YTDLP_COOKIES, written to /tmp once. */
+let envCookiesPathCache: string | null | undefined;
+function envCookiesPath(): string | null {
+  if (envCookiesPathCache !== undefined) return envCookiesPathCache;
+  const raw = process.env.YTDLP_COOKIES?.trim();
+  if (!raw) return (envCookiesPathCache = null);
+  try {
+    fs.mkdirSync(TMP_ROOT, { recursive: true });
+    const p = path.join(TMP_ROOT, "env-cookies.txt");
+    fs.writeFileSync(p, normalizeCookies(raw), { mode: 0o600 });
+    return (envCookiesPathCache = p);
+  } catch (err) {
+    console.error("[ytdlp] Ignoring invalid YTDLP_COOKIES:", err instanceof Error ? err.message : err);
+    return (envCookiesPathCache = null);
+  }
 }
 
 /** Arguments shared by every yt-dlp invocation. */
-function baseArgs(): string[] {
+function baseArgs(cookiesFile: string | null): string[] {
   const args = [
     "--no-playlist",
     "--playlist-items", "1",
@@ -160,8 +228,7 @@ function baseArgs(): string[] {
   ];
   const ff = ffmpegPath();
   if (ff) args.push("--ffmpeg-location", ff);
-  const cookies = cookiesPath();
-  if (cookies) args.push("--cookies", cookies);
+  if (cookiesFile) args.push("--cookies", cookiesFile);
   if (process.env.YTDLP_PROXY) args.push("--proxy", process.env.YTDLP_PROXY);
   if (process.env.YTDLP_EXTRACTOR_ARGS) {
     args.push("--extractor-args", process.env.YTDLP_EXTRACTOR_ARGS);
@@ -169,12 +236,36 @@ function baseArgs(): string[] {
   return args;
 }
 
+export interface RunOptions {
+  signal?: AbortSignal;
+  /** Cookies supplied by the user for this request only. */
+  cookies?: string | null;
+}
+
 // ─── Process runner ─────────────────────────────────────────────────
 
-function run(args: string[], signal?: AbortSignal): Promise<string> {
+async function run(args: string[], { signal, cookies }: RunOptions = {}): Promise<string> {
+  // User cookies go into a private temp file that is removed afterwards.
+  let requestDir: string | null = null;
+  let cookiesFile = envCookiesPath();
+  if (cookies?.trim()) {
+    const content = normalizeCookies(cookies); // validate before touching disk
+    fs.mkdirSync(TMP_ROOT, { recursive: true });
+    requestDir = fs.mkdtempSync(path.join(TMP_ROOT, "req-"));
+    cookiesFile = path.join(requestDir, "cookies.txt");
+    fs.writeFileSync(cookiesFile, content, { mode: 0o600 });
+  }
+  try {
+    return await spawnYtDlp([...baseArgs(cookiesFile), ...args], signal);
+  } finally {
+    if (requestDir) fs.rmSync(requestDir, { recursive: true, force: true });
+  }
+}
+
+function spawnYtDlp(argv: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
-    const child = spawn(ytDlpPath(), [...baseArgs(), ...args], {
+    const child = spawn(ytDlpPath(), argv, {
       env: {
         ...process.env,
         PYTHONIOENCODING: "utf-8",
@@ -235,8 +326,8 @@ export function friendlyError(stderr: string, code: number | null): YtDlpError {
 
   if (text.includes("confirm you") && text.includes("not a bot")) {
     return new YtDlpError(
-      "YouTube is blocking requests from this server (\"confirm you're not a bot\"). " +
-        "The server owner can fix this by setting the YTDLP_COOKIES (and optionally YTDLP_PROXY) environment variable.",
+      "YouTube is blocking this server (\"confirm you're not a bot\"). " +
+        "Open \"Cookies\" under the link field and paste cookies from a browser that is logged in to YouTube.",
       403,
     );
   }
@@ -251,7 +342,7 @@ export function friendlyError(stderr: string, code: number | null): YtDlpError {
     const site = raw.match(/^\[(\w+)\]/)?.[1] ?? "This site";
     return new YtDlpError(
       `${site} only allows downloads for logged-in users from this server. ` +
-        "The server owner can add login cookies for this site to the YTDLP_COOKIES environment variable.",
+        `Open "Cookies" under the link field and paste cookies from a browser that is logged in to ${site}.`,
       403,
     );
   }
@@ -314,8 +405,8 @@ function pickEntry(info: RawInfo): RawInfo {
 const VIDEO_EXTS = ["mp4", "webm", "mkv", "mov", "avi", "flv", "3gp", "m4v", "ts"];
 const AUDIO_EXTS = ["m4a", "mp3", "opus", "ogg", "aac", "wav", "flac", "weba"];
 
-export async function fetchMetadata(url: string, signal?: AbortSignal): Promise<VideoMetadata> {
-  const raw = await run(["-J", url], signal);
+export async function fetchMetadata(url: string, options: RunOptions = {}): Promise<VideoMetadata> {
+  const raw = await run(["-J", url], options);
 
   let info: RawInfo;
   try {
@@ -451,7 +542,7 @@ export function cleanupOldDownloads(maxAgeMs = 15 * 60 * 1000): void {
 export async function downloadToTemp(
   url: string,
   formatId: string,
-  signal?: AbortSignal,
+  options: RunOptions = {},
 ): Promise<{ dir: string; file: string }> {
   const dir = path.join(DOWNLOADS_ROOT, crypto.randomUUID());
   fs.mkdirSync(dir, { recursive: true });
@@ -473,7 +564,7 @@ export async function downloadToTemp(
   args.push(url);
 
   try {
-    await run(args, signal);
+    await run(args, options);
   } catch (err) {
     fs.rmSync(dir, { recursive: true, force: true });
     throw err;
@@ -525,7 +616,7 @@ export async function diagnostics(): Promise<Record<string, unknown>> {
   const result: Record<string, unknown> = {
     ytdlp_path: ytDlpPath(),
     ffmpeg_path: ffmpegPath(),
-    cookies: !!process.env.YTDLP_COOKIES,
+    server_cookies: !!envCookiesPath(),
     proxy: !!process.env.YTDLP_PROXY,
     node: process.version,
   };

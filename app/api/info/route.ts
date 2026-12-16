@@ -1,8 +1,8 @@
 /**
- * POST /api/info  { url }
+ * POST /api/info  { url, cookies? }
  *
- * Runs yt-dlp to read title, thumbnail, duration and the available
- * qualities. Stateless — nothing is stored between requests, so it
+ * Runs yt-dlp to read the title, thumbnail, duration and available
+ * qualities. Stateless: nothing is stored between requests, so it
  * works on serverless platforms such as Vercel.
  */
 
@@ -12,7 +12,7 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 export async function POST(request: Request) {
-  let body: { url?: unknown };
+  let body: { url?: unknown; cookies?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -21,7 +21,8 @@ export async function POST(request: Request) {
 
   try {
     const url = validateUrl(body.url);
-    const meta = await fetchMetadata(url, request.signal);
+    const cookies = typeof body.cookies === "string" ? body.cookies : null;
+    const meta = await fetchMetadata(url, { signal: request.signal, cookies });
     return Response.json(meta);
   } catch (err) {
     const status = err instanceof YtDlpError ? err.status : 500;
